@@ -100,39 +100,27 @@ int main()
     AVCodecContext *pCodecCtx = avcodec_alloc_context3(pCodec);
     avcodec_parameters_to_context(pCodecCtx, pCodecPar);
     avcodec_open2(pCodecCtx, pCodec, NULL);
-
-    // 3. 初始化 SDL2
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER))
-        return -1;
-
-    SDL_Window *window = SDL_CreateWindow("FFmpeg + SDL2 RTSP Player",
-                                          SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                                          pCodecCtx->width / 2, pCodecCtx->height / 2, SDL_WINDOW_RESIZABLE);
-
-    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, 0);
-    SDL_Texture *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_IYUV,
-                                             SDL_TEXTUREACCESS_STREAMING, pCodecCtx->width, pCodecCtx->height);
-
-    // 4. 準備轉換與存放 Frame 的空間
-    struct SwsContext *sws_ctx = sws_getContext(pCodecCtx->width, pCodecCtx->height,
-                                                pCodecCtx->pix_fmt, pCodecCtx->width, pCodecCtx->height,
-                                                AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
-
     AVPacket *packet = av_packet_alloc();
     AVFrame *pFrame = av_frame_alloc();
 
-    // 5. 讀取與解碼迴圈
-    bool quit = false;
-    SDL_Event event;
-    while (!quit)
-    {
-        while (SDL_PollEvent(&event))
-        {
-            if (event.type == SDL_QUIT)
-                quit = true;
-        }
+    // 在迴圈外初始化 SwsContext 與 cv::Mat
+    struct SwsContext *sws_ctx = sws_getContext(
+        pCodecCtx->width,
+        pCodecCtx->height,
+        pCodecCtx->pix_fmt,
+        pCodecCtx->width,
+        pCodecCtx->height,
+        AV_PIX_FMT_BGR24, // 目標格式
+        SWS_BICUBIC,
+        NULL, NULL, NULL);
 
-        if (av_read_frame(pFormatCtx, packet) >= 0)
+    // 預先配置 Mat，避免迴圈內重複 alloc
+    cv::Mat bgrMat(pCodecCtx->height, pCodecCtx->width, CV_8UC3);
+    cv::namedWindow("FFmpeg Decoded Frame show on opencv", cv::WINDOW_NORMAL);
+    bool keepRunning = true;
+    while (keepRunning)
+    {
+        while (av_read_frame(pFormatCtx, packet) >= 0)
         {
             if (packet->stream_index == videoStream)
             {
@@ -140,21 +128,37 @@ int main()
                 {
                     while (avcodec_receive_frame(pCodecCtx, pFrame) == 0)
                     {
-                        // 更新 SDL 畫面 (假設格式為 YUV420P)
-                        SDL_UpdateYUVTexture(texture, NULL,
-                                             pFrame->data[0], pFrame->linesize[0],
-                                             pFrame->data[1], pFrame->linesize[1],
-                                             pFrame->data[2], pFrame->linesize[2]);
+                        // 執行轉換
+                        uint8_t *destData[4] = {bgrMat.data, NULL, NULL, NULL};
+                        int destLinesize[4] = {static_cast<int>(bgrMat.step), 0, 0, 0};
 
-                        SDL_RenderClear(renderer);
-                        SDL_RenderCopy(renderer, texture, NULL, NULL);
-                        SDL_RenderPresent(renderer);
+                        sws_scale(
+                            sws_ctx,
+                            pFrame->data,
+                            pFrame->linesize,
+                            0,
+                            pCodecCtx->height,
+                            destData,
+                            destLinesize);
+                        cv::imshow("FFmpeg Decoded Frame show on opencv", bgrMat);
+                        char key = static_cast<char>(cv::waitKey(1));
+                        if (key == 27 || key == 'q' || key == 'Q')
+                        {
+                            av_packet_unref(packet);
+                            keepRunning = false;
+                            break;
+                        }
                     }
                 }
+                av_packet_unref(packet); // 確保每個 packet 都被釋放
+                if (!keepRunning)
+                {
+                    break;
+                } // 跳出 read_frame 迴圈
             }
-            av_packet_unref(packet);
         }
     }
+    cv::destroyAllWindows();
     // 1. 釋放解碼相關資源
     if (packet)
     {
@@ -178,23 +182,5 @@ int main()
     {
         avformat_close_input(&pFormatCtx); // 此函式會一併釋放 pFormatCtx
     }
-
-    // 3. 釋放 SDL2 資源
-    if (texture)
-    {
-        SDL_DestroyTexture(texture);
-    }
-    if (renderer)
-    {
-        SDL_DestroyRenderer(renderer);
-    }
-    if (window)
-    {
-        SDL_DestroyWindow(window);
-    }
-
-    // 4. 清理全體子系統
-    SDL_Quit();
-
     return 0;
 }
