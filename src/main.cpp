@@ -7,6 +7,7 @@ extern "C"
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
+#include <libavutil/pixdesc.h>
 #include <SDL2/SDL.h>
 }
 
@@ -56,11 +57,25 @@ const AVCodec *find_hw_decoder(AVCodecID id, AVHWDeviceType type)
     return nullptr;
 }
 
+static enum AVPixelFormat get_hw_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts)
+{
+    for (const enum AVPixelFormat *p = pix_fmts; *p != -1; p++)
+    {
+        if (*p == AV_PIX_FMT_CUDA)
+        {
+            // 可以在這裡加一個 log 確認解析度
+            printf("Attempting CUDA init: %dx%d\n", ctx->width, ctx->height);
+            return *p;
+        }
+    }
+    return AV_PIX_FMT_NONE;
+}
+
 int main()
 {
     auto customLogger = customLogger::getInstance();
     customLogger->info("FFMPEG version:{}", av_version_info());
-
+    int ret = 0;
     std::vector<AVHWDeviceType> hw_types = get_supported_hw_types();
 
     const char *rtsp_url = "rtsp://192.168.33.76:8554/test";
@@ -95,13 +110,52 @@ int main()
     if (videoStream == -1)
         return -1;
 
+    customLogger->debug("get stream infomation.");
     AVCodecParameters *pCodecPar = pFormatCtx->streams[videoStream]->codecpar;
+
+    AVHWDeviceType hwType = AV_HWDEVICE_TYPE_CUDA;
+    customLogger->debug("find stream codec id.");
+
     const AVCodec *pCodec = avcodec_find_decoder(pCodecPar->codec_id);
     AVCodecContext *pCodecCtx = avcodec_alloc_context3(pCodec);
+    // 在 avcodec_alloc_context3 之後
+    if (pCodecPar->extradata_size > 0)
+    {
+        pCodecCtx->extradata = (uint8_t *)av_mallocz(pCodecPar->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+        memcpy(pCodecCtx->extradata, pCodecPar->extradata, pCodecPar->extradata_size);
+        pCodecCtx->extradata_size = pCodecPar->extradata_size;
+    }
     avcodec_parameters_to_context(pCodecCtx, pCodecPar);
-    avcodec_open2(pCodecCtx, pCodec, NULL);
+    // 強制設定執行緒數量為 1，這對硬體初始化最穩定
+    pCodecCtx->thread_count = 1;
+
+    customLogger->debug("init hardware codec context.");
+    // C. 初始化硬體設備上下文
+    AVBufferRef *hw_device_ctx = NULL;
+    if (av_hwdevice_ctx_create(&hw_device_ctx, hwType, NULL, NULL, 0) >= 0)
+    {
+        pCodecCtx->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+        pCodecCtx->opaque = (void *)(intptr_t)AV_PIX_FMT_CUDA;
+        pCodecCtx->get_format = get_hw_format;
+    }
+    else
+    {
+        customLogger->error("Failed to create HW device context.");
+    }
+    customLogger->debug("open stream.");
+    ret = avcodec_open2(pCodecCtx, pCodec, NULL);
+    // 在 avcodec_open2 失敗或初始化失敗時
+    if (ret < 0)
+    {
+        customLogger->warn("Hardware acceleration failed, switching to software decoder...");
+        // 釋放原本的 Context 並重新用軟體解碼器初始化
+        pCodec = avcodec_find_decoder(pCodecPar->codec_id);
+        // ... 重新配置 pCodecCtx ...
+    }
     AVPacket *packet = av_packet_alloc();
     AVFrame *pFrame = av_frame_alloc();
+    // 宣告用於硬體轉軟體的 Frame
+    AVFrame *sw_frame = av_frame_alloc();
 
     // 在迴圈外初始化 SwsContext 與 cv::Mat
     struct SwsContext *sws_ctx = sws_getContext(
@@ -128,18 +182,45 @@ int main()
                 {
                     while (avcodec_receive_frame(pCodecCtx, pFrame) == 0)
                     {
-                        // 執行轉換
-                        uint8_t *destData[4] = {bgrMat.data, NULL, NULL, NULL};
+                        AVFrame *display_frame = pFrame;
+
+                        // 1. 檢查是否為硬體格式 (CUDA)
+                        if (pFrame->format == AV_PIX_FMT_CUDA)
+                        {
+                            // 2. 將資料從 GPU 下載到 sw_frame (RAM)
+                            av_frame_unref(sw_frame);
+                            ret = av_hwframe_transfer_data(sw_frame, pFrame, 0);
+                            if (ret < 0)
+                            {
+                                customLogger->error("Error transferring the data to system memory");
+                                continue;
+                            }
+                            // 下載後，sw_frame->format 通常會變成 NV12
+                            sw_frame->width = pFrame->width;
+                            sw_frame->height = pFrame->height;
+                            display_frame = sw_frame;
+                        }
+
+                        sws_ctx = sws_getCachedContext(sws_ctx,
+                                                       display_frame->width, display_frame->height, (AVPixelFormat)display_frame->format,
+                                                       display_frame->width, display_frame->height, AV_PIX_FMT_BGR24,
+                                                       SWS_BICUBIC, NULL, NULL, NULL);
+
+                        // 3. 確保 cv::Mat 大小正確
+                        if (bgrMat.empty() || bgrMat.cols != display_frame->width || bgrMat.rows != display_frame->height)
+                        {
+                            bgrMat.create(display_frame->height, display_frame->width, CV_8UC3);
+                        }
+
+                        // 4. 轉換格式
+                        uint8_t *destData[4] = {bgrMat.data, nullptr, nullptr, nullptr};
                         int destLinesize[4] = {static_cast<int>(bgrMat.step), 0, 0, 0};
 
-                        sws_scale(
-                            sws_ctx,
-                            pFrame->data,
-                            pFrame->linesize,
-                            0,
-                            pCodecCtx->height,
-                            destData,
-                            destLinesize);
+                        sws_scale(sws_ctx,
+                                  display_frame->data, display_frame->linesize, 0,
+                                  display_frame->height, destData, destLinesize);
+
+                        // 5. 顯示
                         cv::imshow("FFmpeg Decoded Frame show on opencv", bgrMat);
                         char key = static_cast<char>(cv::waitKey(1));
                         if (key == 27 || key == 'q' || key == 'Q')
