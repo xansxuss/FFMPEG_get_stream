@@ -10,6 +10,10 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
 set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
 
+set(CMAKE_CUDA_STANDARD 17)
+enable_language(CUDA)
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xptxas=-v")
+
 # 設定輸出目錄
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin/${OUTPUT_SUBDIR})
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/lib/${OUTPUT_SUBDIR})
@@ -20,10 +24,10 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/lib/${OUTPUT_SUBDIR})
 
 # --- Dependencies ---
 
-# 1. OpenCV
-find_package(OpenCV REQUIRED)
 
-# 2. FFmpeg (using PkgConfig)
+
+
+# FFmpeg (using PkgConfig)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET 
     libavcodec 
@@ -31,9 +35,12 @@ pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libswresample 
     libswscale
     libavutil)
-
+# OpenCV
+find_package(OpenCV REQUIRED)
+# SDL2
 find_package(SDL2 REQUIRED)
-
+# cuda
+find_package(CUDAToolkit REQUIRED)
 
 # 3. External libraries
 # spdlog
@@ -51,6 +58,7 @@ add_executable(${PROJECT_NAME} ${SOURCE_FILES})
 
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CUDAToolkit_INCLUDE_DIRS}
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
@@ -58,6 +66,14 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     ${OpenCV_LIBS}
     PkgConfig::FFMPEG
     ${SDL2_LIBRARIES}
+    CUDA::cudart
+    CUDA::nppc           # NPP 核心 (必需)
+    CUDA::nppig          # NPP Image Geometry (縮放、旋轉等，最常用)
+    CUDA::nppim   # Image Morphological (包含 nppiMalloc 等記憶體分配)
+    CUDA::nppicc         # NPP Color Conversion (色彩空間轉換)
+    CUDA::nppif          # NPP Image Filtering
+    CUDA::nppisu 
+
 )
 
 # # Optional: Copy or create logs directory

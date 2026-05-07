@@ -80,7 +80,7 @@ The executable will be located in the `bin/` directory under the respective arch
 
 The application currently uses hardcoded RTSP settings in `src/main.cpp`:
 
-- **RTSP URL:** `rtsp://192.168.33.76:8554/test`
+- **RTSP URL:** `rtsp-url`
 - **Transport:** TCP (for stability)
 - **Timeout:** 5 seconds
 

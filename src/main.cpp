@@ -1,6 +1,9 @@
 #include <iostream>
 #include "logger.h"
 #include <opencv2/opencv.hpp>
+#include <npp.h>
+#include <nppi.h>
+#include <cuda_runtime.h>
 
 extern "C"
 {
@@ -76,7 +79,7 @@ int main()
     auto customLogger = customLogger::getInstance();
     customLogger->info("FFMPEG version:{}", av_version_info());
     int ret = 0;
-    std::vector<AVHWDeviceType> hw_types = get_supported_hw_types();
+    // std::vector<AVHWDeviceType> hw_types = get_supported_hw_types();
 
     const char *rtsp_url = "rtsp://192.168.33.76:8554/test";
     avformat_network_init();
@@ -156,6 +159,13 @@ int main()
     AVFrame *pFrame = av_frame_alloc();
     // 宣告用於硬體轉軟體的 Frame
     AVFrame *sw_frame = av_frame_alloc();
+    AVFrame *display_frame = av_frame_alloc();
+
+    // init nvidia npp context
+    NppStreamContext nppCtx;
+    cudaStream_t cudaStream;
+    cudaStreamCreate(&cudaStream);
+    nppCtx.hStream = cudaStream;
 
     // 在迴圈外初始化 SwsContext 與 cv::Mat
     struct SwsContext *sws_ctx = sws_getContext(
@@ -167,6 +177,14 @@ int main()
         AV_PIX_FMT_BGR24, // 目標格式
         SWS_BICUBIC,
         NULL, NULL, NULL);
+
+    int deviceId = 0;
+    cudaGetDevice(&deviceId);
+    cudaDeviceProp deviceProp;
+    cudaGetDeviceProperties(&deviceProp, deviceId);
+    nppCtx.nCudaDeviceId = deviceId;
+    int stepBytes;
+    uint8_t *pDeviceRGB = nppiMalloc_8u_C3(pCodecCtx->width, pCodecCtx->height, &stepBytes);
 
     // 預先配置 Mat，避免迴圈內重複 alloc
     cv::Mat bgrMat(pCodecCtx->height, pCodecCtx->width, CV_8UC3);
@@ -182,44 +200,41 @@ int main()
                 {
                     while (avcodec_receive_frame(pCodecCtx, pFrame) == 0)
                     {
-                        AVFrame *display_frame = pFrame;
+                        display_frame = pFrame;
 
                         // 1. 檢查是否為硬體格式 (CUDA)
                         if (pFrame->format == AV_PIX_FMT_CUDA)
                         {
-                            // 2. 將資料從 GPU 下載到 sw_frame (RAM)
-                            av_frame_unref(sw_frame);
-                            ret = av_hwframe_transfer_data(sw_frame, pFrame, 0);
-                            if (ret < 0)
-                            {
-                                customLogger->error("Error transferring the data to system memory");
-                                continue;
-                            }
-                            // 下載後，sw_frame->format 通常會變成 NV12
-                            sw_frame->width = pFrame->width;
-                            sw_frame->height = pFrame->height;
-                            display_frame = sw_frame;
+                            Npp8u *pSrc[2] = {(Npp8u *)pFrame->data[0], (Npp8u *)pFrame->data[1]};
+                            NppiSize oSize = {pFrame->width, pFrame->height};
+                            nppiNV12ToBGR_8u_P2C3R_Ctx(pSrc, pFrame->linesize[0], pDeviceRGB, stepBytes, oSize, nppCtx);
+                            cudaMemcpy2DAsync(bgrMat.data, bgrMat.step,
+                                              pDeviceRGB, stepBytes,
+                                              pCodecCtx->width * 3, pCodecCtx->height,
+                                              cudaMemcpyDeviceToHost, cudaStream);
+                            cudaStreamSynchronize(cudaStream);
                         }
-
-                        sws_ctx = sws_getCachedContext(sws_ctx,
-                                                       display_frame->width, display_frame->height, (AVPixelFormat)display_frame->format,
-                                                       display_frame->width, display_frame->height, AV_PIX_FMT_BGR24,
-                                                       SWS_BICUBIC, NULL, NULL, NULL);
-
-                        // 3. 確保 cv::Mat 大小正確
-                        if (bgrMat.empty() || bgrMat.cols != display_frame->width || bgrMat.rows != display_frame->height)
+                        else
                         {
-                            bgrMat.create(display_frame->height, display_frame->width, CV_8UC3);
+                            sws_ctx = sws_getCachedContext(sws_ctx,
+                                                           display_frame->width, display_frame->height, (AVPixelFormat)display_frame->format,
+                                                           display_frame->width, display_frame->height, AV_PIX_FMT_BGR24,
+                                                           SWS_BICUBIC, NULL, NULL, NULL);
+
+                            // 3. 確保 cv::Mat 大小正確
+                            if (bgrMat.empty() || bgrMat.cols != display_frame->width || bgrMat.rows != display_frame->height)
+                            {
+                                bgrMat.create(display_frame->height, display_frame->width, CV_8UC3);
+                            }
+
+                            // 4. 轉換格式
+                            uint8_t *destData[4] = {bgrMat.data, nullptr, nullptr, nullptr};
+                            int destLinesize[4] = {static_cast<int>(bgrMat.step), 0, 0, 0};
+
+                            sws_scale(sws_ctx,
+                                      display_frame->data, display_frame->linesize, 0,
+                                      display_frame->height, destData, destLinesize);
                         }
-
-                        // 4. 轉換格式
-                        uint8_t *destData[4] = {bgrMat.data, nullptr, nullptr, nullptr};
-                        int destLinesize[4] = {static_cast<int>(bgrMat.step), 0, 0, 0};
-
-                        sws_scale(sws_ctx,
-                                  display_frame->data, display_frame->linesize, 0,
-                                  display_frame->height, destData, destLinesize);
-
                         // 5. 顯示
                         cv::imshow("FFmpeg Decoded Frame show on opencv", bgrMat);
                         char key = static_cast<char>(cv::waitKey(1));
@@ -253,7 +268,9 @@ int main()
     {
         sws_freeContext(sws_ctx);
     }
+    nppiFree(pDeviceRGB);
 
+    cudaStreamDestroy(cudaStream);
     // 2. 關閉解碼器與輸入串流
     if (pCodecCtx)
     {
